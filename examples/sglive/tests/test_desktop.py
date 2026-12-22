@@ -33,6 +33,9 @@ class Desktop:
     def foreground(self) -> int:
         return self.window
 
+    def initial_pointer(self) -> dict[str, tuple[float, float]]:
+        return {"desktop_point": (20, 50), "px": (32, 80)}
+
     def focus(self, target: int) -> int:
         return self.editable
 
@@ -422,6 +425,7 @@ def test_desktop_lifetime_stops_listener_and_releases_client(
         )
         monkeypatch.setattr(server, "FRONT_WS", "")
         bar = MagicMock(pid=4242)
+        bar.poll.return_value = None
         start_bar = Mock(return_value=bar)
         monkeypatch.setattr(subprocess, "Popen", start_bar)
 
@@ -433,6 +437,7 @@ def test_desktop_lifetime_stops_listener_and_releases_client(
             )
             client.accept = AsyncMock()
             client.close = AsyncMock()
+            client.send_text = AsyncMock()
             client.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
             gateway.desktop_connected = True
             await server.client_socket(client)
@@ -441,6 +446,12 @@ def test_desktop_lifetime_stops_listener_and_releases_client(
             gateway.dictating = True
             await server.client_socket(client)
             client.accept.assert_awaited_once()
+            assert json.loads(client.send_text.await_args_list[0].args[0]) == {
+                "type": "session_state",
+                "connected": True,
+                "desktop_point": [20, 50],
+                "px": [32, 80],
+            }
             assert (
                 not gateway.dictating
                 and not gateway.desktop_connected
@@ -449,9 +460,15 @@ def test_desktop_lifetime_stops_listener_and_releases_client(
         listener.stop.assert_called_once()
         assert gateway.http.is_closed
         # The bar is a process of its own; left running, it would stay on the screen after the gateway is gone.
-        start_bar.assert_called_once()
+        start_bar.assert_called_once_with(
+            [sys.executable, "-m", "gateway.bar_macos", "--cursor"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            cwd=server.ROOT,
+        )
         bar.wait.assert_called_once()
         assert gateway.bar is None
+        assert desktop.pointer_bar is None and desktop.hidden_process_id is None
         # The capture leaves out the windows of this process, so the model does not see the bar.
         assert hidden == [4242]
 

@@ -141,6 +141,12 @@ class Gateway:
         }
 
     async def broadcast(self, event: dict) -> None:
+        if (
+            MACOS
+            and self.bar
+            and (not self.bar.is_open or self.bar.process.poll() is not None)
+        ):
+            await self.close_bar()
         text = json.dumps(event, ensure_ascii=False, default=str)
         if event["type"] != "frame" and not DESKTOP:
             # Every session leaves a record, so a bad run can be diagnosed afterwards.
@@ -155,16 +161,29 @@ class Gateway:
                 self.clients.discard(client)
 
     def start_bar(self) -> None:
-        self.bar = BarProcess(
-            subprocess.Popen(
-                [sys.executable, "-m", BAR_MODULE], stdin=subprocess.PIPE, cwd=ROOT
+        args = [sys.executable, "-m", BAR_MODULE]
+        if MACOS:
+            self.bar = BarProcess(
+                subprocess.Popen(
+                    [*args, "--cursor"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    cwd=ROOT,
+                ),
+                control_loop=asyncio.get_running_loop(),
             )
-        )
+        else:
+            self.bar = BarProcess(
+                subprocess.Popen(args, stdin=subprocess.PIPE, cwd=ROOT)
+            )
 
     async def close_bar(self) -> None:
         if self.bar:
             bar, self.bar = self.bar, None
             await asyncio.to_thread(bar.close)
+            if MACOS and self.tabs:
+                self.tabs.page.pointer_bar = None
+                self.tabs.page.hidden_process_id = None
 
     def record(self, name: str, value: float) -> None:
         self.samples[name].append(value)
@@ -740,19 +759,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             loop.call_soon_threadsafe(on_input, is_escape)
 
         if STATUS_BAR:
-            gateway.start_bar()
-        if MACOS:
-            monitor = InputMonitor(notify)
             try:
-                gateway.tabs = Tabs(
-                    [
-                        DesktopPage(
-                            monitor, gateway.bar.process.pid if gateway.bar else None
-                        )
-                    ]
+                gateway.start_bar()
+            except OSError:
+                pass
+        if MACOS:
+            try:
+                monitor = InputMonitor(notify)
+            except RuntimeError:
+                await gateway.close_bar()
+                raise
+            try:
+                page = DesktopPage(
+                    monitor, gateway.bar.process.pid if gateway.bar else None
                 )
+                page.pointer_bar = gateway.bar
+                gateway.tabs = Tabs([page])
             except RuntimeError:
                 monitor.stop()
+                await gateway.close_bar()
                 raise
             listeners = (monitor,)
         else:
@@ -843,6 +868,14 @@ async def client_socket(socket: WebSocket) -> None:
     try:
         await socket.accept()
         gateway.clients.add(socket)
+        if MACOS:
+            await gateway.broadcast(
+                {
+                    "type": "session_state",
+                    "connected": True,
+                    **gateway.tabs.page.initial_pointer(),
+                }
+            )
         if FRONT_WS and gateway.front_task is None:
             gateway.front_task = asyncio.create_task(gateway.front_loop())
         while True:
@@ -875,6 +908,8 @@ async def client_socket(socket: WebSocket) -> None:
             await gateway.stop("disconnect")
             gateway.memory.reset()
             await gateway.close_front()
+            if MACOS:
+                await gateway.broadcast({"type": "session_state", "connected": False})
             gateway.desktop_connected = False
         elif not gateway.clients:
             # Note (Yanchuan Tang): the browser session outlives its clients, and what the last one said must not reach the next one's prompts.

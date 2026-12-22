@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import queue
@@ -11,12 +12,13 @@ import sys
 import threading
 from dataclasses import dataclass
 from enum import Enum
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 
 LINE_CHARACTERS = 120
 # Events the gateway may have waiting for the bar, and how long the bar gets to leave by itself.
 QUEUED_LINES = 256
 EXIT_SECONDS = 2.0
+POINTER_ACK_SECONDS = 1.5
 READY = "Ready"
 VOICE_TITLE = "LIVE VOICE"
 # The look both windows draw, in points: a card for the voice above a capsule for the agent.
@@ -53,6 +55,36 @@ class BarView:
     voice: str
     status: str
     phase: Phase
+    connected: bool = False
+    cursor_point: tuple[float, float] | None = None
+    pointer_lock_id: int | None = None
+    pointer_ack_id: int | None = None
+    pointer_move_point: tuple[float, float] | None = None
+    pointer_press_id: int | None = None
+    pointer_press_count: int = 0
+
+
+@dataclass(kw_only=True, frozen=True)
+class CursorMotion:
+    start_point: tuple[float, float]
+    target_point: tuple[float, float]
+    started_at_seconds: float
+
+    @property
+    def duration_seconds(self) -> float:
+        distance_points = math.dist(self.start_point, self.target_point)
+        return min(0.22, max(0.07, distance_points / 4500)) if distance_points else 0.0
+
+    def sample(self, now_seconds: float) -> tuple[tuple[float, float], bool]:
+        duration = self.duration_seconds
+        if not duration or now_seconds >= self.started_at_seconds + duration:
+            return self.target_point, True
+        progress = max(0, (now_seconds - self.started_at_seconds) / duration)
+        eased = progress * progress * (3 - 2 * progress)
+        return (
+            self.start_point[0] + (self.target_point[0] - self.start_point[0]) * eased,
+            self.start_point[1] + (self.target_point[1] - self.start_point[1]) * eased,
+        ), False
 
 
 def wave_heights(phase: Phase, seconds: float) -> list[float]:
@@ -83,6 +115,52 @@ def describe(action: dict) -> str:
     return ("Again: " if action.get("again") else "") + " ".join(dict.fromkeys(words))
 
 
+def appkit_display_point(
+    point: tuple[float, float],
+    quartz_bounds: tuple[float, float, float, float],
+    appkit_frame: tuple[float, float, float, float],
+) -> tuple[float, float] | None:
+    """Map a Quartz point on one display to its AppKit frame (whose y axis goes up)."""
+    x, y = point
+    left, top, width, height = quartz_bounds
+    if not (left <= x < left + width and top <= y < top + height):
+        return None
+    frame_x, frame_y, frame_width, frame_height = appkit_frame
+    return (
+        frame_x + (x - left) * frame_width / width,
+        frame_y + frame_height - (y - top) * frame_height / height,
+    )
+
+
+def cursor_panel_geometry(
+    point: tuple[float, float],
+    display_frame: tuple[float, float, float, float],
+    panel_size_points: float,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Keep the panel on the display, preserving the target as the local arrow tip."""
+    x, y = point
+    left, bottom, width, height = display_frame
+    origin = (
+        max(left, min(x - panel_size_points / 2, left + width - panel_size_points)),
+        max(
+            bottom, min(y - panel_size_points / 2, bottom + height - panel_size_points)
+        ),
+    )
+    return origin, (x - origin[0], y - origin[1])
+
+
+def desktop_action_point(point: object) -> tuple[float, float] | None:
+    if (
+        isinstance(point, (list, tuple))
+        and len(point) == 2
+        and all(
+            isinstance(value, (int, float)) and math.isfinite(value) for value in point
+        )
+    ):
+        return float(point[0]), float(point[1])
+    return None
+
+
 class Bar:
     def __init__(self) -> None:
         self.heard = ""
@@ -92,10 +170,52 @@ class Bar:
         # A screen task ends with an event of its own; any other request is over once its one action is shown.
         self.is_looking = False
         self.is_dictating = False
+        self.connected = False
+        self.cursor_point: tuple[float, float] | None = None
+        self.pointer_lock_id: int | None = None
+        self.pointer_lock_point: tuple[float, float] | None = None
+        self.last_pointer_lock_id = -1
 
     def apply(self, event: dict) -> BarView:
         kind = event["type"]
-        if kind == "speech_started":
+        if kind == "pointer_lock":
+            lock_id = int(event["id"])
+            if lock_id == self.pointer_lock_id:
+                return self.view(
+                    pointer_ack_id=lock_id, pointer_move_point=self.pointer_lock_point
+                )
+            if lock_id > self.last_pointer_lock_id:
+                self.last_pointer_lock_id = lock_id
+                self.pointer_lock_id = lock_id
+                point = desktop_action_point(event.get("desktop_point"))
+                self.pointer_lock_point = point
+                if self.connected and point is not None:
+                    self.cursor_point = point
+                return self.view(pointer_ack_id=lock_id, pointer_move_point=point)
+        elif kind == "pointer_unlock":
+            if event["id"] == self.pointer_lock_id:
+                self.pointer_lock_id = None
+                self.pointer_lock_point = None
+        elif (
+            kind == "pointer_clicked"
+            and self.connected
+            and event["id"] == self.pointer_lock_id
+        ):
+            point = desktop_action_point(event.get("desktop_point"))
+            if point is not None:
+                self.cursor_point = point
+                count = 2 if event.get("click_count") == 2 else 1
+                return self.view(
+                    pointer_press_id=event["id"], pointer_press_count=count
+                )
+        elif kind == "session_state":
+            was_connected = self.connected
+            self.connected = event["connected"]
+            if self.connected and not was_connected:
+                self.cursor_point = desktop_action_point(event.get("desktop_point"))
+            elif not self.connected:
+                self.cursor_point = None
+        elif kind == "speech_started":
             self.heard, self.is_hearing = "", True
         elif kind == "user_text":
             self.heard = event["text"]
@@ -104,11 +224,25 @@ class Bar:
         elif kind == "task":
             self.is_looking = event["route"] == "look"
             self.phase, self.status = Phase.WORKING, "Looking at the screen…"
-        elif kind == "action" and self.is_looking:
-            self.phase = Phase.WORKING
-            self.status = f"Step {event['step'] + 1} · {describe(event['action'])}"
         elif kind == "action":
-            self.phase, self.status = Phase.IDLE, f"✓ {describe(event['action'])}"
+            action = event["action"]
+            if (
+                self.connected
+                and event.get("status", "succeeded") == "succeeded"
+                and action["action"] in ("click", "double_click", "drag", "scroll")
+            ):
+                point = desktop_action_point(event.get("desktop_point"))
+                if action["action"] == "drag":
+                    point = (
+                        desktop_action_point(event.get("desktop_end_point")) or point
+                    )
+                if point is not None:
+                    self.cursor_point = point
+            if self.is_looking:
+                self.phase = Phase.WORKING
+                self.status = f"Step {event['step'] + 1} · {describe(action)}"
+            else:
+                self.phase, self.status = Phase.IDLE, f"✓ {describe(action)}"
         elif kind == "confirm_request":
             self.phase = Phase.CONFIRMING
             self.status = f'Say "confirm" or "cancel": {describe(event["action"])}'
@@ -136,7 +270,13 @@ class Bar:
             self.phase, self.status = Phase.FAILED, event["message"]
         return self.view()
 
-    def view(self) -> BarView:
+    def view(
+        self,
+        pointer_ack_id: int | None = None,
+        pointer_move_point: tuple[float, float] | None = None,
+        pointer_press_id: int | None = None,
+        pointer_press_count: int = 0,
+    ) -> BarView:
         # Note (Yanchuan Tang): speech holds the executor back, so hearing shows over the work it interrupts.
         if self.is_hearing:
             voice, phase = f"{one_line(self.heard)} …".lstrip(), Phase.HEARING
@@ -144,7 +284,18 @@ class Bar:
             voice, phase = one_line(self.heard), Phase.DICTATING
         else:
             voice, phase = one_line(self.heard), self.phase
-        return BarView(voice=voice, status=one_line(self.status), phase=phase)
+        return BarView(
+            voice=voice,
+            status=one_line(self.status),
+            phase=phase,
+            connected=self.connected,
+            cursor_point=self.cursor_point,
+            pointer_lock_id=self.pointer_lock_id,
+            pointer_ack_id=pointer_ack_id,
+            pointer_move_point=pointer_move_point,
+            pointer_press_id=pointer_press_id,
+            pointer_press_count=pointer_press_count,
+        )
 
 
 def read_views(events: BinaryIO, views: queue.Queue[BarView | None]) -> None:
@@ -158,7 +309,11 @@ def read_views(events: BinaryIO, views: queue.Queue[BarView | None]) -> None:
         except (ValueError, KeyError, TypeError):
             # Note (Yanchuan Tang): a line this bar cannot read must not end the thread that keeps the gateway's pipe empty.
             continue
-        if view != shown:
+        if (
+            view.pointer_ack_id is not None
+            or view.pointer_press_id is not None
+            or view != shown
+        ):
             views.put(view)
             shown = view
     views.put(None)
@@ -175,15 +330,93 @@ def start_reading() -> queue.Queue[BarView | None]:
     return views
 
 
+class BarCommandHandler(Protocol):
+    def __call__(self, command: str) -> None: ...
+
+
 class BarProcess:
     """The gateway's end of the bar. A thread does the writing, so a bar that stops reading cannot hold up the gateway."""
 
-    def __init__(self, process: subprocess.Popen) -> None:
+    def __init__(
+        self,
+        process: subprocess.Popen[bytes],
+        *,
+        control_loop: asyncio.AbstractEventLoop | None = None,
+        command: BarCommandHandler | None = None,
+    ) -> None:
         self.process = process
         self.lines: queue.Queue[bytes | None] = queue.Queue(maxsize=QUEUED_LINES)
         self.is_open = True
+        self.control_loop = control_loop
+        self.command = command
+        self.pointer_id = 0
+        self.pending_acks: dict[int, asyncio.Future[None]] = {}
         self.writer = threading.Thread(target=self.write_lines, daemon=True)
         self.writer.start()
+        if control_loop is not None:
+            self.reader = threading.Thread(target=self.read_lines, daemon=True)
+            self.reader.start()
+
+    def read_lines(self) -> None:
+        """Receive only the desktop bar control protocol, on a separate pipe."""
+        try:
+            with self.process.stdout as pipe:
+                for line in pipe:
+                    self.receive(line)
+        except OSError:
+            return
+
+    def receive(self, line: bytes) -> None:
+        try:
+            event = json.loads(line)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(event, dict) or self.control_loop is None:
+            return
+        try:
+            if event.get("type") == "bar_ack" and type(event.get("id")) is int:
+                self.control_loop.call_soon_threadsafe(self.acknowledge, event["id"])
+            elif (
+                event.get("type") == "bar_command"
+                and event.get("command") in ("toggle_mic", "stop", "end")
+                and self.command is not None
+            ):
+                self.control_loop.call_soon_threadsafe(self.command, event["command"])
+        except RuntimeError:
+            # The gateway may have closed its loop before the bar finished leaving.
+            return
+
+    def acknowledge(self, pointer_id: int) -> None:
+        pending = self.pending_acks.get(pointer_id)
+        if pending is not None and not pending.done():
+            pending.set_result(None)
+
+    async def lock_pointer(
+        self, *, desktop_point: tuple[float, float] | None = None
+    ) -> int:
+        """Wait for the panel to become click-through and show the action target."""
+        if not self.is_open or self.control_loop is None:
+            raise TimeoutError("Desktop control panel unavailable")
+        self.pointer_id += 1
+        pointer_id = self.pointer_id
+        pending = asyncio.get_running_loop().create_future()
+        self.pending_acks[pointer_id] = pending
+        locked = False
+        try:
+            event: dict[str, object] = {"type": "pointer_lock", "id": pointer_id}
+            if desktop_point is not None:
+                event["desktop_point"] = desktop_point
+            self.send(event)
+            await asyncio.wait_for(pending, timeout=POINTER_ACK_SECONDS)
+            locked = True
+        finally:
+            self.pending_acks.pop(pointer_id, None)
+            if not locked:
+                self.unlock_pointer(pointer_id)
+        return pointer_id
+
+    def unlock_pointer(self, pointer_id: int) -> None:
+        self.send({"type": "pointer_unlock", "id": pointer_id})
 
     def write_lines(self) -> None:
         try:
