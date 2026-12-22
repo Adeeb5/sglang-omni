@@ -13,6 +13,7 @@ import objc
 import Quartz as Q
 import ScreenCaptureKit as SC
 from gateway import accessibility as ax
+from gateway.bar import BarProcess
 from gateway.macos_input import InputMonitor, click, drag, keypress, scroll
 from playwright.async_api import Error as PlaywrightError
 
@@ -179,6 +180,7 @@ async def open_app(name: str) -> None:
 
 class DesktopPage:
     url = "desktop://macos"
+    pointer_bar: BarProcess | None = None
 
     def __init__(self, monitor: InputMonitor, hidden_process_id: int | None) -> None:
         self.monitor = monitor
@@ -293,30 +295,60 @@ class DesktopPage:
     async def act(
         self, target: Target, action: dict, control: ax.Control | None = None
     ) -> None:
-        self.check(target)
         kind = action["action"]
-        if kind == "open_app":
-            await open_app(action["name"])
-        elif kind in ("type", "type_text"):
-            await self.type_text(target, action["text"])
-        elif kind in ("key", "press_key", "enter"):
-            ax.check_input(ax.focus(target.pid))
-            keypress("Enter" if kind == "enter" else action["key"])
-        elif kind in ("click", "double_click"):
-            x, y = target.point(action["x"], action["y"])
-            double = kind == "double_click"
-            if control is None or not ax.press_control(control, x, y, double):
+        pointer_id = None
+        bar = self.pointer_bar
+        if bar is not None and kind in ("click", "double_click", "drag", "scroll"):
+            self.check(target)
+            focus_before_lock = self.focus(target)
+            hit_actions = (
+                (
+                    action,
+                    {"action": "click", "x": action["to_x"], "y": action["to_y"]},
+                )
+                if kind == "drag"
+                else (action,)
+            )
+            hits_before_lock = tuple(self.hit(target, entry) for entry in hit_actions)
+            try:
+                pointer_id = await bar.lock_pointer()
+            except TimeoutError as exc:
+                raise PlaywrightError(
+                    "Desktop panel did not release pointer control"
+                ) from exc
+        try:
+            self.check(target)
+            if pointer_id is not None and (
+                self.focus(target) != focus_before_lock
+                or tuple(self.hit(target, entry) for entry in hit_actions)
+                != hits_before_lock
+            ):
+                raise PlaywrightError("Focused control or action target changed")
+            if kind == "open_app":
+                await open_app(action["name"])
+            elif kind in ("type", "type_text"):
+                await self.type_text(target, action["text"])
+            elif kind in ("key", "press_key", "enter"):
+                ax.check_input(ax.focus(target.pid))
+                keypress("Enter" if kind == "enter" else action["key"])
+            elif kind in ("click", "double_click"):
+                x, y = target.point(action["x"], action["y"])
+                double = kind == "double_click"
+                if control is None or not ax.press_control(control, x, y, double):
+                    if target.generation != self.monitor.generation:
+                        raise PlaywrightError("User took control before click")
+                    click(x, y, double)
+            elif kind == "drag":
+                start_x, start_y = target.point(action["x"], action["y"])
+                end_x, end_y = target.point(action["to_x"], action["to_y"])
                 if target.generation != self.monitor.generation:
-                    raise PlaywrightError("User took control before click")
-                click(x, y, double)
-        elif kind == "drag":
-            start_x, start_y = target.point(action["x"], action["y"])
-            end_x, end_y = target.point(action["to_x"], action["to_y"])
-            if target.generation != self.monitor.generation:
-                raise PlaywrightError("User took control before drag")
+                    raise PlaywrightError("User took control before drag")
+                else:
+                    drag(start_x, start_y, end_x, end_y)
+            elif kind == "scroll":
+                scroll(action["dy"])
             else:
-                drag(start_x, start_y, end_x, end_y)
-        elif kind == "scroll":
-            scroll(action["dy"])
-        else:
-            raise PlaywrightError(f"Unsupported macOS action {kind!r}")
+                raise PlaywrightError(f"Unsupported macOS action {kind!r}")
+        finally:
+            if pointer_id is not None:
+                bar.unlock_pointer(pointer_id)

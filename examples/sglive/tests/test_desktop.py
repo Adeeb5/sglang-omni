@@ -402,8 +402,9 @@ def test_shortcut_is_tagged_and_balanced(monkeypatch: pytest.MonkeyPatch) -> Non
     assert len(sent) == 2
 
 
+@pytest.mark.parametrize("native_enabled", [True, False])
 def test_desktop_lifetime_stops_listener_and_releases_client(
-    desktop: Desktop, monkeypatch: pytest.MonkeyPatch
+    desktop: Desktop, monkeypatch: pytest.MonkeyPatch, native_enabled: bool
 ) -> None:
     async def run() -> None:
         gateway = Gateway()
@@ -421,7 +422,9 @@ def test_desktop_lifetime_stops_listener_and_releases_client(
             raising=False,
         )
         monkeypatch.setattr(server, "FRONT_WS", "")
+        monkeypatch.setattr(server, "STATUS_BAR", native_enabled)
         bar = MagicMock(pid=4242)
+        bar.poll.return_value = None
         start_bar = Mock(return_value=bar)
         monkeypatch.setattr(subprocess, "Popen", start_bar)
 
@@ -433,6 +436,7 @@ def test_desktop_lifetime_stops_listener_and_releases_client(
             )
             client.accept = AsyncMock()
             client.close = AsyncMock()
+            client.send_text = AsyncMock()
             client.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
             gateway.desktop_connected = True
             await server.client_socket(client)
@@ -441,6 +445,11 @@ def test_desktop_lifetime_stops_listener_and_releases_client(
             gateway.dictating = True
             await server.client_socket(client)
             client.accept.assert_awaited_once()
+            assert json.loads(client.send_text.await_args_list[0].args[0]) == {
+                "type": "session_state",
+                "connected": True,
+                "native_controls": native_enabled,
+            }
             assert (
                 not gateway.dictating
                 and not gateway.desktop_connected
@@ -449,11 +458,21 @@ def test_desktop_lifetime_stops_listener_and_releases_client(
         listener.stop.assert_called_once()
         assert gateway.http.is_closed
         # The bar is a process of its own; left running, it would stay on the screen after the gateway is gone.
-        start_bar.assert_called_once()
-        bar.wait.assert_called_once()
         assert gateway.bar is None
-        # The capture leaves out the windows of this process, so the model does not see the bar.
-        assert hidden == [4242]
+        if native_enabled:
+            start_bar.assert_called_once_with(
+                [sys.executable, "-m", "gateway.bar_macos", "--controls"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                cwd=server.ROOT,
+            )
+            bar.wait.assert_called_once()
+            assert desktop.pointer_bar is None and desktop.hidden_process_id is None
+            # The capture leaves out the windows of this process, so the model does not see the bar.
+            assert hidden == [4242]
+        else:
+            start_bar.assert_not_called()
+            assert hidden == [None]
 
     asyncio.run(run())
 
